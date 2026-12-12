@@ -1,100 +1,136 @@
 """Template table over admitted readings.
 
-A question starts at one plugin, so the table keeps that plugin's templates and,
-under each template, the reading ids in arrival order.  The packed form keeps
-one flat list per reading: id, plugin slot, template slot, promised count, uses
-and verdict slot.  Template lists are rebuilt from that list, so nothing is
-written twice.
+A question starts at one plugin, so the table keeps that plugin's templates and
+folds the several arrivals of one text into a single slot while building: the
+slot holds the severest reading and the largest argument taking count seen.
+
+The packed form is a compact, order fixed byte string: a magic mark, the plugin
+names, every distinct template text once, then one fixed width record per
+reading.  The plugin/template groups are rebuilt from the records when the
+bytes are read back, so a reading is stored exactly once.
 """
 
 from __future__ import annotations
 
-import json
+import struct
 
-from . import VERDICTS, Tally
+from . import SEVERITY, Tally, VERDICTS
 
-_MAGIC = "FS1"
+_MAGIC = b"FS1"
+_HEADER = struct.Struct(">HH")
+_TEXT = struct.Struct(">H")
+_RECORD = struct.Struct(">IHBBBB")
+_COUNT = struct.Struct(">I")
 
 
 def build(records, tally=None):
-    """Group admitted readings by plugin, then by template."""
+    """Group admitted readings by plugin, then by template.
+
+    Each distinct (plugin, template) pair is folded into one slot: the slot's
+    verdict is the severest arrival and its uses count the largest one.
+    """
     tally = Tally() if tally is None else tally
     groups = {}
-    names = []
-    place = {}
+    texts = []
+    places = {}
     for record in records:
-        tally.charge(2)
-        slots = groups.setdefault(record["plugin"], {})
-        text = record["template"]
-        if text not in place:
-            place[text] = len(names)
-            names.append(text)
-        ids = slots.setdefault(text, [])
-        if not ids:
-            ids.append(record["id"])
         tally.charge(1)
+        text = record["template"]
+        if text not in places:
+            places[text] = len(texts)
+            texts.append(text)
+        bucket = groups.get(record["plugin"])
+        if bucket is None:
+            bucket = {}
+            groups[record["plugin"]] = bucket
+        slot = bucket.get(text)
+        if slot is None:
+            tally.charge(1)
+            bucket[text] = [record["verdict"], record["uses"]]
+            continue
+        if SEVERITY[record["verdict"]] > SEVERITY[slot[0]]:
+            slot[0] = record["verdict"]
+        if record["uses"] > slot[1]:
+            slot[1] = record["uses"]
+
     return {
-        "records": list(records),
-        "by_id": {record["id"]: record for record in records},
+        "records": records,
         "groups": groups,
         "keys": sorted(groups),
-        "texts": names,
-        "places": place,
+        "texts": texts,
+        "places": places,
     }
 
 
 def serialize(index, tally=None):
-    """Write the table out as bytes."""
+    """Write the table out as deterministic bytes."""
     tally = Tally() if tally is None else tally
     names = index["keys"]
-    place = {name: position for position, name in enumerate(names)}
-    texts = index["texts"]
-    rows = []
-    for record in index["records"]:
+    name_place = {name: position for position, name in enumerate(names)}
+    places = index["places"]
+
+    out = bytearray()
+    out += _MAGIC
+    out += _HEADER.pack(len(names), len(index["texts"]))
+    for name in names:
+        raw = name.encode("utf-8")
+        out += _TEXT.pack(len(raw))
+        out += raw
+    for text in index["texts"]:
+        raw = text.encode("utf-8")
+        out += _TEXT.pack(len(raw))
+        out += raw
+
+    rows = index["records"]
+    out += _COUNT.pack(len(rows))
+    verdict_place = {name: position for position, name in enumerate(VERDICTS)}
+    for record in rows:
         tally.charge(1)
-        rows.append(
-            {
-                "id": record["id"],
-                "plugin": place[record["plugin"]],
-                "template": index["places"][record["template"]],
-                "argc": record["argc"],
-                "uses": record["uses"],
-                "verdict": VERDICTS.index(record["verdict"]),
-            }
+        out += _RECORD.pack(
+            record["id"],
+            places[record["template"]],
+            name_place[record["plugin"]],
+            record["argc"],
+            record["uses"],
+            verdict_place[record["verdict"]],
         )
-    payload = {
-        "m": _MAGIC,
-        "k": names,
-        "t": texts,
-        "r": rows,
-        "g": {
-            name: {text: list(ids) for text, ids in sorted(index["groups"][name].items())}
-            for name in names
-        },
-    }
-    return json.dumps(payload, sort_keys=True, indent=1).encode("utf-8")
+    return bytes(out)
 
 
 def deserialize(data):
     """Rebuild a table from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("m") != _MAGIC:
+    if data[: len(_MAGIC)] != _MAGIC:
         raise ValueError("unknown table payload")
-    names = list(payload["k"])
-    texts = list(payload["t"])
+    offset = len(_MAGIC)
+    name_count, text_count = _HEADER.unpack_from(data, offset)
+    offset += _HEADER.size
+
+    names = []
+    for _ in range(name_count):
+        length = _TEXT.unpack_from(data, offset)[0]
+        offset += _TEXT.size
+        names.append(data[offset : offset + length].decode("utf-8"))
+        offset += length
+
+    texts = []
+    for _ in range(text_count):
+        length = _TEXT.unpack_from(data, offset)[0]
+        offset += _TEXT.size
+        texts.append(data[offset : offset + length].decode("utf-8"))
+        offset += length
+
+    record_count = _COUNT.unpack_from(data, offset)[0]
+    offset += _COUNT.size
     records = []
     groups = {}
-    places = {}
-    for packed in payload["r"]:
-        rid = packed["id"]
-        plugin_slot = packed["plugin"]
-        text_slot = packed["template"]
-        argc = packed["argc"]
-        uses = packed["uses"]
-        verdict_slot = packed["verdict"]
+    for _ in range(record_count):
+        rid, text_slot, plugin_slot, argc, uses, verdict_slot = _RECORD.unpack_from(
+            data, offset
+        )
+        offset += _RECORD.size
         plugin = names[plugin_slot]
         text = texts[text_slot]
-        places[text] = text_slot
+        verdict = VERDICTS[verdict_slot]
         records.append(
             {
                 "id": int(rid),
@@ -102,15 +138,25 @@ def deserialize(data):
                 "template": text,
                 "argc": int(argc),
                 "uses": int(uses),
-                "verdict": VERDICTS[verdict_slot],
+                "verdict": verdict,
             }
         )
-        groups.setdefault(plugin, {}).setdefault(text, []).append(int(rid))
+        bucket = groups.get(plugin)
+        if bucket is None:
+            bucket = {}
+            groups[plugin] = bucket
+        slot = bucket.get(text)
+        if slot is None:
+            bucket[text] = [verdict, uses]
+        else:
+            if SEVERITY[verdict] > SEVERITY[slot[0]]:
+                slot[0] = verdict
+            if uses > slot[1]:
+                slot[1] = uses
     return {
         "records": records,
-        "by_id": {record["id"]: record for record in records},
         "groups": groups,
         "keys": sorted(groups),
         "texts": texts,
-        "places": places,
+        "places": {text: position for position, text in enumerate(texts)},
     }

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from . import SEVERITY, Tally
+from . import Tally
 
 _PLUGIN = re.compile(r"^pl-[a-z]{3,8}$")
 _TEMPLATE = re.compile(r"^[A-Za-z0-9 %._-]{1,48}$")
@@ -20,7 +20,13 @@ FLAGS = "-+ 0#"
 
 
 def scan(template):
-    """Read one template: returns ``(uses, flag)`` with flag write or malformed."""
+    """Read one template: returns ``(uses, flag)`` with flag write or malformed.
+
+    ``%%`` is a literal percent and takes no argument.  Any other ``%`` opens a
+    conversion (flags, width, dot plus precision, then a conversion letter); a
+    conversion that cannot complete is malformed, ``%n`` is a write and every
+    other completed conversion takes exactly one argument.
+    """
     uses = 0
     flag = ""
     index = 0
@@ -41,12 +47,9 @@ def scan(template):
             index += 1
             while index < size and template[index] in "0123456789":
                 index += 1
-        if index >= size:
+        if index >= size or template[index] not in CONV:
+            flag = "malformed"
             break
-        if template[index] not in CONV:
-            uses += 1
-            index += 1
-            continue
         if template[index] == "n":
             flag = "write"
         else:
@@ -56,7 +59,11 @@ def scan(template):
 
 
 def read(lines, tally=None):
-    """Split raw lines into records; returns ``(records, refused)``."""
+    """Split raw lines into records; returns ``(records, refused)``.
+
+    The first broken rule names the refusal code, in shape, plugin, template
+    then promised count order.  Refused lines leave no record behind.
+    """
     tally = Tally() if tally is None else tally
     records = []
     refused = {}
@@ -65,7 +72,7 @@ def read(lines, tally=None):
         refused[code] = refused.get(code, 0) + 1
 
     for line in lines:
-        tally.charge(2)
+        tally.charge(1)
         parts = line.strip().split("|")
         if len(parts) != 3:
             refuse("bad_shape")
@@ -81,15 +88,15 @@ def read(lines, tally=None):
             refuse("bad_argc")
             continue
         argc = int(argc_text)
-        if argc > 99:
+        if argc > 9:
             refuse("bad_argc")
             continue
         uses, flag = scan(template)
         if flag:
             verdict = flag
         else:
-            verdict = "clean"
-        tally.charge(3)
+            verdict = "starved" if uses > argc else "clean"
+        tally.charge(2)
         records.append(
             {
                 "id": len(records),
